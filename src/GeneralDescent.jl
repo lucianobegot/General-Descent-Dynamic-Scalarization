@@ -1,26 +1,64 @@
 using LinearAlgebra
 using Random
 
+function _gd_paper_separation_too_close(archive::Vector{Vector{T}},
+                                        candidate::Vector{T}, alpha::T) where {T<:AbstractFloat}
+    isempty(archive) && return false
+    m = length(candidate)
+    all(length(point) == m for point in archive) ||
+        throw(DimensionMismatch("Objective dimensions differ."))
+    local_min = fill(typemax(T), m)
+    local_max = fill(-typemax(T), m)
+    @inbounds for point in archive, i in 1:m
+        local_min[i] = min(local_min[i], point[i])
+        local_max[i] = max(local_max[i], point[i])
+    end
+    @inbounds for point in archive
+        distance = zero(T)
+        for i in 1:m
+            scale = max(one(T), local_max[i] - local_min[i])
+            distance = max(distance, abs(candidate[i] - point[i]) / scale)
+            distance > alpha && break
+        end
+        distance <= alpha && return true
+    end
+    return false
+end
+
+function _gd_relative_collection_gate(scalarized_norm::T,
+                                      max_objective_norm::T, lambda::T) where {T<:AbstractFloat}
+    ratio = iszero(max_objective_norm) ?
+        (iszero(scalarized_norm) ? zero(T) : T(Inf)) :
+        scalarized_norm / max_objective_norm
+    return isfinite(ratio) && ratio <= lambda, ratio
+end
+
 # Pareto check for objective gradients stored in columns.
 # The same implementation is kept in the research and submission GD files.
-# Projected gradient starts from uniform weights and stops when the normalized
-# scalarized-gradient norm ||sum_i w_i*g_i||/max_i||g_i|| is small.
-# The final decision then uses the model-value inequality stated in the paper:
-#   max_i <g_i,d> + ||d||^2/2 >= -tau*max_i ||g_i||^2.
+# The strict rule obtains a convex combination with the same Cauchy-direction
+# subproblem used by SD and accepts only when its normalized norm directly
+# satisfies the manuscript inequality.  The projected-gradient implementation
+# is retained solely for historical regression through `:legacy_model`.
 # Reference: Beck (2017), First-Order Methods in Optimization, Ch. 10.
 function _gd_pareto_check(G::Matrix{T}, project_simplex;
                           sigma::T=T(1e-1), tau::T=T(1e-3),
-                          relative::Bool=true, maxiter::Int=2000) where {T<:AbstractFloat}
+                          relative::Bool=true, maxiter::Int=2000,
+                          decision_rule::Symbol=:norm_certificate) where {T<:AbstractFloat}
     @assert isfinite(sigma) && sigma > 0
     @assert isfinite(tau) && tau >= 0
     @assert maxiter >= 0
+    @assert decision_rule in (:legacy_model, :norm_certificate)
     n, m = size(G)
     @assert n > 0 && m > 0
     w = fill(one(T) / T(m), m)
     invalid(iter) = (status=:invalid, reason=:nonfinite, weights=copy(w),
                      iterations=iter, alpha=T(NaN), stationarity=T(NaN),
-                     residual=T(NaN), converged=false)
-    all(isfinite, G) || return invalid(0)
+                     residual=T(NaN), converged=false, certified=false,
+                     certificate_threshold=T(NaN), decision_rule=decision_rule)
+    # Use the same numerical admissibility rule as the safe evaluation
+    # wrappers used by SD, SD-NM, and the independent archive audit.  Merely
+    # finite but excessively large gradients are not reliable certificates.
+    all(is_a_number, G) || return invalid(0)
 
     # One COMMON scale preserves the original simplex problem and its
     # relative tolerance. Two divisions avoid squaring tiny/huge gradients.
@@ -28,7 +66,9 @@ function _gd_pareto_check(G::Matrix{T}, project_simplex;
     if iszero(scale)
         return (status=:accepted, reason=:zero_gradients, weights=w,
                 iterations=0, alpha=zero(T), stationarity=zero(T),
-                residual=zero(T), converged=true)
+                residual=zero(T), converged=true, certified=true,
+                certificate_threshold=relative ? sqrt(T(2)*tau) : sqrt(T(2)*tau),
+                decision_rule=decision_rule)
     end
     B = G ./ scale
     colscale = maximum(norm(view(B, :, i)) for i in 1:m)
@@ -38,6 +78,38 @@ function _gd_pareto_check(G::Matrix{T}, project_simplex;
     isfinite(L) && L > 0 || return invalid(0)
     # max_i ||B[:,i]||^2 = 1. Absolute tolerances need the same rescaling.
     threshold = relative ? tau : ((sqrt(tau) / scale) / colscale)^2
+    certificate_threshold = relative ? sqrt(T(2) * tau) :
+        ((sqrt(T(2) * tau) / scale) / colscale)
+
+    if decision_rule == :norm_certificate
+        # evalSD! solves min_{w in Delta} 0.5*||B*w||^2.  Acceptance is safe
+        # even if the numerical minimizer is inexact: the returned weights
+        # themselves exhibit a convex combination below the certificate
+        # threshold.  Solver failures are inconclusive and therefore rejected.
+        JF = Matrix(transpose(B))
+        d = zeros(T, n)
+        lambda = zeros(T, m)
+        d, lambda, info = evalSD!(n, m, d, lambda, JF)
+        if info != 1 || !all(isfinite, d) || !all(isfinite, lambda)
+            return (status=:inconclusive, reason=:direction_failure,
+                    weights=copy(w), iterations=0, alpha=T(NaN),
+                    stationarity=T(NaN), residual=T(NaN), converged=false,
+                    certified=false, certificate_threshold=certificate_threshold,
+                    decision_rule=decision_rule)
+        end
+        w .= lambda
+        residual = norm(d)
+        roundoff = T(16) * eps(T) * T(max(n, m))
+        certified = residual <= certificate_threshold + roundoff
+        q = residual^2 / T(2)
+        return (status=certified ? :accepted : :rejected,
+                reason=:cauchy_direction_norm, weights=copy(w), iterations=0,
+                alpha=q, stationarity=q, residual=residual, converged=true,
+                certified=certified, certificate_threshold=certificate_threshold,
+                decision_rule=decision_rule)
+    end
+
+    solver_threshold = min(sigma, certificate_threshold)
     roundoff = T(16) * eps(T) * T(max(n, m))
     v, h = zeros(T, n), zeros(T, m)
 
@@ -51,18 +123,28 @@ function _gd_pareto_check(G::Matrix{T}, project_simplex;
         # as the stopping test in the manuscript.
         residual = norm(v)
         isfinite(residual) || return invalid(iter)
-        converged = residual <= sigma + roundoff
+        converged = residual <= (decision_rule == :norm_certificate ?
+            solver_threshold : sigma) + roundoff
         if converged || iter == maxiter
-            # The model-value inequality classifies the weights obtained at
-            # either the norm test or the iteration safeguard.
-            status = theta + roundoff >= -threshold ? :accepted : :rejected
-            reason = converged ? :scalarized_gradient_norm : :iteration_limit
+            certified = residual <= certificate_threshold + roundoff
+            if decision_rule == :norm_certificate
+                status = certified ? :accepted : :inconclusive
+                reason = converged ? :scalarized_gradient_norm :
+                    (certified ? :certificate_at_iteration_limit : :iteration_limit)
+            else
+                # Historical behavior retained solely for paired ablations.
+                status = theta + roundoff >= -threshold ? :accepted : :rejected
+                reason = converged ? :scalarized_gradient_norm : :iteration_limit
+            end
             # Raw alpha is diagnostic only; it can overflow for enormous G.
             # The decision uses the corresponding finite normalized value.
             alpha = iszero(theta) ? zero(T) : ((theta * colscale) * scale * colscale) * scale
             return (status=status, reason=reason, weights=copy(w),
                     iterations=iter, alpha=alpha, stationarity=q,
-                    residual=residual, converged=converged)
+                    residual=residual, converged=converged,
+                    certified=certified,
+                    certificate_threshold=certificate_threshold,
+                    decision_rule=decision_rule)
         end
         wnew = project_simplex(w .- h ./ L)
         all(isfinite, wnew) && all(>=(zero(T)), wnew) || return invalid(iter)
@@ -76,7 +158,7 @@ end
 
 """
     GeneralDescent!(n, m, x; ref_policy=:max, M=10, zh_theta=0.99, gm_gamma=0.85,
-                    epsopt=1e-6, beta=1.0, eta=1e-4, sigma1=0.1, sigma2=0.5,
+                    epsopt=1e-5, beta=1.0, eta=1e-4, sigma1=0.1, sigma2=0.5,
                     iprint=true, maxiter=10_000, w0=nothing,
                     direction_rule=:grad,            # future hook
                     step2_mode=:reference,          # :reference or :monotone
@@ -95,15 +177,18 @@ end
                     adaptive_burnin_iters=30, adaptive_min_initial_weight_changes=20,
                     adaptive_reject_limit=20, adaptive_rescue_iters=10,
                     weight_acceptance=:descent,
-                    collect=false, collect_alpha=0.05, collect_atol=1e-9,
+                    collect=false, collect_alpha=1e-3, collect_atol=1e-9,
                     collect_filter_style=nothing,    # nothing, :final, :during, or :during_novelty
-                    collect_archive_mode=:final,      # legacy alias: :final, :incremental_output, :incremental_novelty
+                    collect_archive_mode=:incremental_output,
                     collect_metric=:global_span,      # :global_span or :component_span
-                    collect_grad_gate=false, collect_lambda=1e-2, collect_gate_mode=:absolute,
-                    collect_on_weight_change=true, force_collect_requires_novelty=false,
+                    collect_separation_rule=:paper_existing_archive,
+                    collect_grad_gate=false, collect_lambda=1e-2, collect_gate_mode=:relative_local,
+                    collect_prescreen_separation=true,
+                    collect_on_weight_change=true, force_collect_requires_novelty=true,
                     always_collect_final=true,
                     archive_collect_interval=0, archive_collect_requires_novelty=true,
-                    pc_check=false, pc_sigma=1e-1, pc_tau=1e-3, pc_tau_mode=:absolute, pc_maxiter=2000,
+                    pc_check=false, pc_sigma=1e-1, pc_tau=1e-3, pc_tau_mode=:absolute,
+                    pc_maxiter=2000, pc_decision_rule=:norm_certificate,
                     preserve_extremes=false, extreme_tau=1e-4,
                     time_limit=nothing, stop_on_time_only=false)
 
@@ -137,7 +222,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                          M::Int = 10,
                          zh_theta::T = T(0.99),
                          gm_gamma::T = T(0.85),
-                         epsopt::T = T(1e-6),
+                         epsopt::T = T(1e-5),
                          beta::T = T(1.0),
                          eta::T = T(1e-4),
                          sigma1::T = T(0.1),
@@ -176,16 +261,18 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                          adaptive_rescue_iters::Int = 10,
                          weight_acceptance::Symbol = :descent,
                           collect::Bool = false,
-                          collect_alpha::T = T(0.05),
+                          collect_alpha::T = T(1e-3),
                           collect_atol::T = T(1e-9),
                           collect_filter_style::Union{Nothing,Symbol} = nothing,
-                          collect_archive_mode::Symbol = :final,
+                          collect_archive_mode::Symbol = :incremental_output,
                           collect_metric::Symbol = :global_span,
+                          collect_separation_rule::Symbol = :paper_existing_archive,
                           collect_grad_gate::Bool = false,
                          collect_lambda::T = T(1e-2),
-                         collect_gate_mode::Symbol = :absolute,
+                          collect_gate_mode::Symbol = :relative_local,
+                          collect_prescreen_separation::Bool = true,
                          collect_on_weight_change::Bool = true,
-                         force_collect_requires_novelty::Bool = false,
+                         force_collect_requires_novelty::Bool = true,
                          always_collect_final::Bool = true,
                          archive_collect_interval::Int = 0,
                          archive_collect_requires_novelty::Bool = true,
@@ -194,6 +281,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                          pc_tau::T = T(1e-3),
                          pc_tau_mode::Symbol = :absolute,
                          pc_maxiter::Int = 2000,
+                         pc_decision_rule::Symbol = :norm_certificate,
                          preserve_extremes::Bool = false,
                          extreme_tau::T = T(1e-4),
                          time_limit = nothing,
@@ -235,6 +323,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     @assert max_nu_decay_tau === nothing || (zero(T) < max_nu_decay_tau < one(T))
     @assert max_nu_decay_k0 >= 0
     @assert collect_metric in (:global_span, :component_span)
+    @assert collect_separation_rule in (:legacy_candidate_span, :paper_existing_archive)
     @assert collect_filter_style === nothing || collect_filter_style in (:final, :during, :during_novelty)
     if collect_filter_style !== nothing
         collect_archive_mode = if collect_filter_style == :final
@@ -250,24 +339,32 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         collect_archive_mode == :final ? :final :
         collect_archive_mode == :incremental_output ? :during :
         :during_novelty
+    collect_separation_rule == :paper_existing_archive && collect_archive_mode == :final &&
+        throw(ArgumentError("paper_existing_archive requires incremental archive maintenance."))
     @assert collect_lambda >= 0
     @assert isfinite(collect_alpha) && collect_alpha >= 0
     @assert isfinite(collect_atol) && collect_atol >= 0
-    @assert collect_gate_mode in (:absolute, :relative_initial)
+    @assert collect_gate_mode in (:absolute, :relative_initial, :relative_local)
     @assert archive_collect_interval >= 0
     @assert isfinite(pc_sigma) && pc_sigma > 0
     @assert isfinite(pc_tau) && pc_tau >= 0
     @assert pc_tau_mode in (:absolute, :relative_grad_scale2)
+    @assert pc_decision_rule in (:legacy_model, :norm_certificate)
     @assert pc_maxiter >= 1
     @assert extreme_tau >= 0
     @assert time_limit === nothing || time_limit > 0
     @assert !stop_on_time_only || time_limit !== nothing
+    total_start_time_ns = time_ns()
 
     # workspaces
     g     = Vector{T}(undef, n)
     gF    = Vector{T}(undef, n)
     d     = Vector{T}(undef, n)
     fvec  = Vector{T}(undef, m)
+    gate_gradient = Vector{T}(undef, n)
+    gate_scalarized_gradient = Vector{T}(undef, n)
+    local_objective_grad_scale = Ref(zero(T))
+    collection_gate_ngev = Ref(0)
 
     # weights
     w = if w0 === nothing
@@ -297,8 +394,10 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     end
     function gradF!(xv::Vector{T}, wv::Vector{T}, out::Vector{T})
         fill!(out, zero(T))
+        max_gradient_norm = zero(T)
         @inbounds for i in 1:m
             evalg!(n, xv, g, i)
+            max_gradient_norm = max(max_gradient_norm, norm(g))
             wi = wv[i]
             if wi != zero(T)
                 @simd for j in 1:n
@@ -306,6 +405,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                 end
             end
         end
+        local_objective_grad_scale[] = max_gradient_norm
         out
     end
     function eval_objectives!(xv::Vector{T}, out::Vector{T})
@@ -585,7 +685,36 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
             end
         end
         return _gd_pareto_check(G, project_simplex; sigma=pc_sigma, tau=pc_tau,
-                                relative=pc_tau_mode == :relative_grad_scale2, maxiter=pc_maxiter)
+                                relative=pc_tau_mode == :relative_grad_scale2,
+                                maxiter=pc_maxiter, decision_rule=pc_decision_rule)
+    end
+
+    # In the corrected mode, certification precedes dominance insertion.
+    # Otherwise an uncertified point could remove a certified point from the
+    # incremental archive and the later filtering step could not restore it.
+    prearchive_pc = pc_check && pc_decision_rule == :norm_certificate
+    pc_checked_count = 0
+    pc_pass_count = 0
+    pc_alpha_hist = T[]
+    pc_stationarity_hist = T[]
+    pc_residual_hist = T[]
+    pc_iteration_hist = Int[]
+    pc_status_hist = Symbol[]
+    pc_reason_hist = Symbol[]
+    pc_filter_time_accumulated = Ref(0.0)
+    function certify_candidate!(xv::Vector{T})
+        check = nothing
+        pc_filter_time_accumulated[] += @elapsed check = pareto_critical_check_at(xv)
+        push!(pc_alpha_hist, check.alpha)
+        push!(pc_stationarity_hist, check.stationarity)
+        push!(pc_residual_hist, check.residual)
+        push!(pc_iteration_hist, check.iterations)
+        push!(pc_status_hist, check.status)
+        push!(pc_reason_hist, check.reason)
+        pc_checked_count += 1
+        accepted = check.status == :accepted
+        pc_pass_count += accepted
+        return accepted
     end
 
     # Keep collection history separate from the nondominated output. With
@@ -615,6 +744,13 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     end
     function too_close_to_collected(zv::Vector{T})
         collect_alpha <= zero(T) && return false
+        if collect_separation_rule == :paper_existing_archive
+            # Equation used in the manuscript: compare with the existing
+            # nondominated archive, before inserting the candidate, and use
+            # s_i=max(1, observed component span).  For an empty archive the
+            # first point is accepted; for a singleton every s_i equals one.
+            return _gd_paper_separation_too_close(nd_f, zv, collect_alpha)
+        end
         archive = collect_archive_mode == :incremental_novelty ? nd_f : collected_f
         if collect_metric == :component_span
             @inbounds for zk in archive
@@ -686,40 +822,93 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     end
     function maybe_collect!(xv::Vector{T}, zv::Vector{T})
         valid_candidate(xv, zv) || return :invalid
-        # Include this candidate in the observed span before separation,
-        # even when separation subsequently rejects it.
-        update_bbox!(zv)
+        # The legacy rule includes the candidate in the observed span before
+        # testing it.  The manuscript rule uses only the existing archive.
+        collect_separation_rule == :legacy_candidate_span && update_bbox!(zv)
         extreme = improves_extreme(zv)
         (!extreme && too_close_to_collected(zv)) && return :too_close
+        prearchive_pc && !certify_candidate!(xv) && return :not_critical
         nd_status = update_incremental_nd!(xv, zv)
         nd_status in (:dominated, :duplicate) && collect_archive_mode == :incremental_novelty && return nd_status
         push!(collected_x, copy(xv))
         push!(collected_f, copy(zv))
+        collect_separation_rule == :paper_existing_archive && update_bbox!(zv)
         update_extremes!(zv)
         return :accepted
     end
     function force_collect!(xv::Vector{T}, zv::Vector{T})
-        # These sites bypass the outer-gradient gate and, by default,
-        # separation. Output deduplication, dominance and the PC check remain.
+        # These sites bypass the outer-gradient gate.  In the corrected mode,
+        # separation and Pareto certification still precede archive insertion.
         valid_candidate(xv, zv) || return :invalid
-        update_bbox!(zv)
+        collect_separation_rule == :legacy_candidate_span && update_bbox!(zv)
         if force_collect_requires_novelty && too_close_to_collected(zv)
             return :too_close
         end
+        prearchive_pc && !certify_candidate!(xv) && return :not_critical
         nd_status = update_incremental_nd!(xv, zv)
         nd_status in (:dominated, :duplicate) && collect_archive_mode == :incremental_novelty && return nd_status
         push!(collected_x, copy(xv))
         push!(collected_f, copy(zv))
+        collect_separation_rule == :paper_existing_archive && update_bbox!(zv)
         update_extremes!(zv)
         return :accepted
     end
+    online_archive_time = Ref(0.0)
+    function timed_maybe_collect!(xv::Vector{T}, zv::Vector{T})
+        status = :invalid
+        online_archive_time[] += @elapsed status = maybe_collect!(xv, zv)
+        return status
+    end
+    function timed_force_collect!(xv::Vector{T}, zv::Vector{T})
+        status = :invalid
+        online_archive_time[] += @elapsed status = force_collect!(xv, zv)
+        return status
+    end
     initial_gnorm = Ref(one(T))
-    function collect_gate_pass(gnorm_current::T)
-        !collect_grad_gate && return true
-        if collect_gate_mode == :relative_initial
-            return gnorm_current <= collect_lambda * max(initial_gnorm[], eps(T))
+    collect_gate_checked_count = 0
+    collect_gate_pass_count = 0
+    collect_gate_ratio_hist = T[]
+    collect_separation_prescreen_reject_count = 0
+    function collection_gradient_at!(xv::Vector{T}, wv::Vector{T})
+        fill!(gate_scalarized_gradient, zero(T))
+        max_gradient_norm = zero(T)
+        @inbounds for i in 1:m
+            valid = try
+                evalg!(n, xv, gate_gradient, i)
+                all(isfinite, gate_gradient)
+            catch err
+                err isa DomainError || rethrow()
+                false
+            end
+            collection_gate_ngev[] += 1
+            valid || return false, T(Inf), T(Inf)
+            max_gradient_norm = max(max_gradient_norm, norm(gate_gradient))
+            wi = wv[i]
+            if wi != zero(T)
+                @simd for j in 1:n
+                    gate_scalarized_gradient[j] += wi * gate_gradient[j]
+                end
+            end
         end
-        return gnorm_current <= collect_lambda
+        scalarized_norm = norm(gate_scalarized_gradient)
+        return isfinite(scalarized_norm) && isfinite(max_gradient_norm),
+               scalarized_norm, max_gradient_norm
+    end
+    function collect_gate_pass(gnorm_current::T, objective_grad_scale::T)
+        !collect_grad_gate && return true
+        collect_gate_checked_count += 1
+        pass = if collect_gate_mode == :relative_initial
+            gnorm_current <= collect_lambda * max(initial_gnorm[], eps(T))
+        elseif collect_gate_mode == :relative_local
+            accepted, ratio = _gd_relative_collection_gate(
+                gnorm_current, objective_grad_scale, collect_lambda)
+            push!(collect_gate_ratio_hist, ratio)
+            accepted
+        else
+            gnorm_current <= collect_lambda
+        end
+        collect_gate_pass_count += pass
+        return pass
     end
     function nondominated_indices(F::Vector{Vector{T}})
         keep = fill(true, length(F))
@@ -739,6 +928,12 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         keep
     end
 
+    # Counters must exist before the initial point can be certified.  In the
+    # corrected collection mode, a point that already passes the local
+    # gradient gate is checked before the first iteration.
+    outiter = 0; nfev = m; ngev = m; inform = 0
+    line_search_backtracks = 0
+
     # init
     Fk = if collect
         eval_objectives!(x, fvec); dot(w, fvec)
@@ -748,7 +943,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     gradF!(x, w, gF)
     gnorm = norm(gF)
     initial_gnorm[] = max(gnorm, eps(T))
-    collect && collect_gate_pass(gnorm) && maybe_collect!(x, fvec)
+    collect && collect_gate_pass(gnorm, local_objective_grad_scale[]) && timed_maybe_collect!(x, fvec)
     if track_iterates
         if collect
             push!(f_hist, copy(fvec))
@@ -818,14 +1013,6 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     drsc_accept_count = 0
     drsc_transform_count = 0
     forced_collect_count = 0
-    pc_checked_count = 0
-    pc_pass_count = 0
-    pc_alpha_hist = T[]
-    pc_stationarity_hist = T[]
-    pc_residual_hist = T[]
-    pc_iteration_hist = Int[]
-    pc_status_hist = Symbol[]
-    pc_reason_hist = Symbol[]
     if ref_policy == :max
         window = T[ Fk ]
         rho = maximum(window)
@@ -844,7 +1031,6 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     push!(weight_changed_hist, false)
     push!(weight_change_norm_hist, zero(T))
 
-    outiter = 0; nfev = m; ngev = m; inform = 0
     start_time_ns = time_ns()
     elapsed_seconds() = (time_ns() - start_time_ns) / 1.0e9
     time_remaining() = time_limit === nothing || elapsed_seconds() < Float64(time_limit)
@@ -876,13 +1062,40 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         gTd = dot(gF, d)
         nu_step2 = split_alpha === nothing ? (step2_mode == :monotone ? zero(T) : v) : split_alpha * v
         step2_ref = Fk + nu_step2
+        accepted_gate_gradient_valid = false
+        accepted_gate_gradient = similar(gF)
+        accepted_gate_scale = zero(T)
         while true
             xt = @. x + t*d
             if collect
                 valid_trial = eval_trial_objectives!(xt, fvec); nfev += m
                 Ft = valid_trial ? dot(w, fvec) : T(Inf)
-                if collect_gate_pass(gnorm)
-                    collect_status = maybe_collect!(xt, fvec)
+                trial_gate_gradient_valid = false
+                trial_gate_norm = gnorm
+                trial_gate_scale = local_objective_grad_scale[]
+                separation_prescreen_reject = valid_trial &&
+                    collect_prescreen_separation &&
+                    collect_grad_gate && collect_gate_mode == :relative_local &&
+                    collect_separation_rule == :paper_existing_archive &&
+                    !preserve_extremes &&
+                    _gd_paper_separation_too_close(nd_f, fvec, collect_alpha)
+                if separation_prescreen_reject
+                    collect_separation_prescreen_reject_count += 1
+                    collect_too_close_count += 1
+                    consecutive_collect_too_close += 1
+                elseif valid_trial && collect_grad_gate && collect_gate_mode == :relative_local
+                    trial_gate_gradient_valid, trial_gate_norm, trial_gate_scale =
+                        collection_gradient_at!(xt, w)
+                end
+                if !separation_prescreen_reject && (valid_trial && trial_gate_gradient_valid ||
+                   (valid_trial && collect_gate_mode != :relative_local) ||
+                   (valid_trial && !collect_grad_gate))
+                    gate_pass = collect_gate_pass(trial_gate_norm, trial_gate_scale)
+                else
+                    gate_pass = false
+                end
+                if gate_pass
+                    collect_status = timed_maybe_collect!(xt, fvec)
                     if collect_status == :accepted
                         collect_accept_count += 1
                         iters_since_collect_accept = 0
@@ -897,13 +1110,27 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                 Ft = F_at(xt, w); nfev += m
             end
             if Ft <= step2_ref + eta*t*gTd
-                x .= xt; Fk = Ft; break
+                x .= xt; Fk = Ft
+                if collect && collect_gate_mode == :relative_local &&
+                   trial_gate_gradient_valid
+                    accepted_gate_gradient .= gate_scalarized_gradient
+                    accepted_gate_scale = trial_gate_scale
+                    accepted_gate_gradient_valid = true
+                end
+                break
             end
+            line_search_backtracks += 1
             t = sigma2 * t
             if t <= eps(T)
                 if isfinite(Ft)
                     x .= xt
                     Fk = Ft
+                    if collect && collect_gate_mode == :relative_local &&
+                       trial_gate_gradient_valid
+                        accepted_gate_gradient .= gate_scalarized_gradient
+                        accepted_gate_scale = trial_gate_scale
+                        accepted_gate_gradient_valid = true
+                    end
                 end
                 break
             end
@@ -911,7 +1138,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
 
         if collect && archive_collect_interval > 0 && iters_since_archive_collect >= archive_collect_interval
             if archive_collect_requires_novelty
-                archive_status = maybe_collect!(x, fvec)
+                archive_status = timed_maybe_collect!(x, fvec)
                 if archive_status == :accepted
                     archive_collect_count += 1
                     collect_accept_count += 1
@@ -923,7 +1150,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                     consecutive_collect_too_close += 1
                 end
             else
-                force_collect!(x, fvec)
+                timed_force_collect!(x, fvec)
                 archive_collect_count += 1
                 collect_accept_count += 1
                 iters_since_collect_accept = 0
@@ -1092,7 +1319,7 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
             push!(weight_change_iter, outiter)
             push!(weight_change_norm, Δw)
             if collect && collect_on_weight_change
-                forced_status = force_collect!(x, fvec)
+                forced_status = timed_force_collect!(x, fvec)
                 if forced_status == :accepted
                     forced_collect_count += 1
                 elseif forced_status == :too_close
@@ -1142,7 +1369,12 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         end
         push!(nu_hist, v); push!(rho_hist, rho)
 
-        gradF!(x, w, gF); ngev += m
+        if accepted_gate_gradient_valid && !w_changed
+            gF .= accepted_gate_gradient
+            local_objective_grad_scale[] = accepted_gate_scale
+        else
+            gradF!(x, w, gF); ngev += m
+        end
         gnorm = norm(gF)
         if track_iterates
             if collect
@@ -1159,11 +1391,11 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
 
     if collect && always_collect_final
         eval_objectives!(x, fvec); nfev += m
-        force_collect!(x, fvec)
+        timed_force_collect!(x, fvec)
     end
 
     nd_filter_time = zero(T)
-    pc_filter_time = zero(T)
+    pc_filter_time = T(pc_filter_time_accumulated[])
     if collect && !isempty(collected_f)
         if collect_archive_mode == :final
             nd_filter_time = @elapsed keep = nondominated_indices(collected_f)
@@ -1175,8 +1407,8 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         else
             nd_filter_time = zero(T)
         end
-        if pc_check && !isempty(nd_x)
-            pc_filter_time = @elapsed begin
+        if pc_check && !prearchive_pc && !isempty(nd_x)
+            pc_filter_time += @elapsed begin
                 nd_x_pc = Vector{Vector{T}}()
                 nd_f_pc = Vector{Vector{T}}()
                 for i in eachindex(nd_x)
@@ -1197,13 +1429,21 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
                 empty!(nd_f); append!(nd_f, nd_f_pc)
             end
         end
-        pc_pass_count = length(nd_x)
+        prearchive_pc || (pc_pass_count = length(nd_x))
     end
+
+    total_time = (time_ns() - total_start_time_ns) / 1.0e9
+    archive_time = max(0.0, online_archive_time[] - pc_filter_time_accumulated[]) + Float64(nd_filter_time)
+    verification_time = Float64(pc_filter_time)
+    method_time = max(0.0, total_time - archive_time - verification_time)
 
     return x, w, (
         outiter = outiter,
         nfev = nfev,
-        ngev = ngev,
+        ngev = ngev + collection_gate_ngev[],
+        collection_gate_ngev = collection_gate_ngev[],
+        line_search_backtracks = line_search_backtracks,
+        direction_subproblems = 0,
         gnorm = gnorm,
         inform = inform,
         policy = ref_policy,
@@ -1220,6 +1460,8 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         weight_change_norm_hist = weight_change_norm_hist,
         weight_change_iter = weight_change_iter,
         weight_change_norm = weight_change_norm,
+        nu_terminal = isempty(nu_hist) ? zero(T) : last(nu_hist),
+        max_weight_change_norm = isempty(weight_change_norm) ? zero(T) : maximum(weight_change_norm),
         x_hist = track_iterates ? x_hist : Vector{Vector{T}}(),
         f_hist = track_iterates ? f_hist : Vector{Vector{T}}(),
         weight_changed_count = weight_changed_count,
@@ -1257,8 +1499,15 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         collect_filter_style = resolved_collect_filter_style,
         collect_archive_mode = collect_archive_mode,
         collect_metric = collect_metric,
+        collect_separation_rule = collect_separation_rule,
         collect_lambda = collect_lambda,
         collect_gate_mode = collect_gate_mode,
+        collect_gate_checked_count = collect_gate_checked_count,
+        collect_gate_pass_count = collect_gate_pass_count,
+        collect_gate_reject_count = collect_gate_checked_count - collect_gate_pass_count,
+        collect_gate_ratio_hist = collect_gate_ratio_hist,
+        collect_prescreen_separation = collect_prescreen_separation,
+        collect_separation_prescreen_reject_count = collect_separation_prescreen_reject_count,
         collect_on_weight_change = collect_on_weight_change,
         force_collect_requires_novelty = force_collect_requires_novelty,
         always_collect_final = always_collect_final,
@@ -1268,16 +1517,26 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         pc_tau = pc_tau,
         pc_tau_mode = pc_tau_mode,
         pc_maxiter = pc_maxiter,
+        pc_decision_rule = pc_decision_rule,
         pc_checked_count = pc_checked_count,
         pc_pass_count = pc_pass_count,
         pc_rejected_count = max(0, pc_checked_count - pc_pass_count),
-        pc_rule = :scalarized_gradient_norm_v1,
+        pc_rule = pc_decision_rule,
         pc_negative_count = count(==(:rejected), pc_status_hist),
         pc_inconclusive_count = count(==(:inconclusive), pc_status_hist),
         pc_invalid_count = count(==(:invalid), pc_status_hist),
         pc_iteration_limit_count = count(==(:iteration_limit), pc_reason_hist),
+        pc_limit_reached_count = count(==(pc_maxiter), pc_iteration_hist),
+        pc_uncertified_limit_count = count(i ->
+            pc_iteration_hist[i] == pc_maxiter && pc_status_hist[i] != :accepted,
+            eachindex(pc_iteration_hist)),
         nd_filter_time = nd_filter_time,
         pc_filter_time = pc_filter_time,
+        online_archive_time = online_archive_time[],
+        method_time = method_time,
+        archive_time = archive_time,
+        verification_time = verification_time,
+        total_time = total_time,
         pc_alpha_hist = pc_alpha_hist,
         pc_stationarity_hist = pc_stationarity_hist,
         pc_residual_hist = pc_residual_hist,
@@ -1288,6 +1547,9 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         extreme_tau = extreme_tau,
         time_limit = time_limit,
         stop_on_time_only = stop_on_time_only,
+        stop_reason = inform == 1 ? :scalarized_gradient_norm :
+            (inform == 3 ? :time_limit : :maxiter),
+        terminal_measure = gnorm,
         elapsed_time = elapsed_seconds(),
     )
 end
