@@ -2,8 +2,10 @@ using Printf
 using Random
 
 const GD_TOL = 1.0e-5
-const SD_TOL = 1.0e-6
+const SD_TOL = 1.0e-5
 const ARCHIVE_ATOL = 1.0e-12
+const COLLECTION_SEPARATION = 1.0e-3
+const COLLECTION_GATE = 1.0e-2
 
 "Return reproducible weights uniformly distributed on the unit simplex."
 function simplex_weights(m, count, seed)
@@ -55,14 +57,14 @@ function warmup_method(method, problem)
             split_alpha=0.0, rng=MersenneTwister(990_002), collect=false)
     elseif method == :SD
         SteepestDescent!(n, m, copy(x0); epsopt=SD_TOL,
-            maxiter=1, scaleF=false, iprint=false)
+            stop_measure=:direction_norm, maxiter=1, scaleF=false, iprint=false)
     else
         SteepestDescentNonMonotone!(n, m, copy(x0); M=4,
             eta=1.0e-4, rho=0.5, initial_step=1.0, epsopt=SD_TOL,
-            maxiter=1, scaleF=false, iprint=false)
+            stop_measure=:direction_norm, maxiter=1, scaleF=false, iprint=false)
     end
     method == :GD || pareto_critical_candidates([x0], n, m;
-        sigma=0.1, tau=0.01, maxiter=1)
+        sigma=0.1, tau=0.01, maxiter=1, decision_rule=:norm_certificate)
     _, sample_f = reported_nondominated_archive(problem, [x0], n, m;
         atol=ARCHIVE_ATOL)
     state = PersistentNDArchive(Float64, m; atol=ARCHIVE_ATOL)
@@ -86,9 +88,27 @@ function run_case(method::Symbol, problem::String, block::Int;
     archive = PersistentNDArchive(Float64, m; atol=ARCHIVE_ATOL)
     all_x = Vector{Vector{Float64}}()
     stats = Any[]
-    candidates = converged = 0
+    candidates = converged = iteration_limits = failures = 0
+    iterations = objective_evaluations = gradient_evaluations = 0
+    backtracks = direction_subproblems = 0
     solver_time = check_time = archive_time = 0.0
     wall_start = time_ns()
+
+    function record_run!(run_stats)
+        iterations += run_stats.outiter
+        objective_evaluations += run_stats.nfev
+        gradient_evaluations += run_stats.ngev
+        backtracks += method == :GD ? run_stats.line_search_backtracks : run_stats.backtracks
+        direction_subproblems += method == :GD ? 0 : run_stats.direction_subproblems
+        reason = method == :GD ? run_stats.stop_reason : run_stats.reason
+        if run_stats.inform == 1
+            converged += 1
+        elseif reason == :maxiter
+            iteration_limits += 1
+        else
+            failures += 1
+        end
+    end
 
     if method == :GD
         for start_index in 1:nstarts
@@ -106,21 +126,32 @@ function run_case(method::Symbol, problem::String, block::Int;
                     step2_mode=:reference, step3_mode=:nonmonotone,
                     split_alpha=0.0, rng=MersenneTwister(rng_seed),
                     collect=true, collect_filter_style=:during,
-                    collect_alpha=0.003, collect_atol=ARCHIVE_ATOL,
+                    collect_archive_mode=:incremental_output,
+                    collect_alpha=COLLECTION_SEPARATION, collect_atol=ARCHIVE_ATOL,
                     collect_metric=:component_span,
-                    collect_grad_gate=true, collect_lambda=1.0e-2,
-                    collect_gate_mode=:absolute,
+                    collect_separation_rule=:paper_existing_archive,
+                    collect_prescreen_separation=true,
+                    collect_grad_gate=true, collect_lambda=COLLECTION_GATE,
+                    collect_gate_mode=:relative_local,
                     collect_on_weight_change=true,
-                    force_collect_requires_novelty=false,
+                    force_collect_requires_novelty=true,
                     always_collect_final=true,
                     pc_check=true, pc_sigma=1.0e-1, pc_tau=1.0e-2,
-                    pc_tau_mode=:relative_grad_scale2, pc_maxiter=2000)
-                solver_time += run_stats.elapsed_time
+                    pc_tau_mode=:relative_grad_scale2, pc_maxiter=2000,
+                    pc_decision_rule=:norm_certificate)
+                solver_time += run_stats.method_time
+                check_time += run_stats.verification_time
+                archive_time += run_stats.archive_time
+                checked = Vector{Vector{Float64}}()
+                quality = nothing
+                check_time += @elapsed checked, quality = pareto_critical_candidates(
+                    run_stats.nd_x, n, m; sigma=0.1, tau=0.01, maxiter=2000,
+                    decision_rule=:norm_certificate)
                 local_count = 0
                 archive_time += @elapsed local_count = add_reported_points!(
-                    archive, all_x, problem, run_stats.nd_x, n, m)
+                    archive, all_x, problem, checked, n, m)
                 candidates += local_count
-                converged += run_stats.inform == 1
+                record_run!(run_stats)
                 keep_stats && push!(stats, run_stats)
             end
         end
@@ -130,22 +161,25 @@ function run_case(method::Symbol, problem::String, block::Int;
             n, m, x0, _, _, _, _, _ = inip(problem, start_seed)
             solution, run_stats = if method == :SD
                 SteepestDescent!(n, m, copy(x0); epsopt=SD_TOL,
-                    maxiter=maxiter, scaleF=false, iprint=iprint)
+                    stop_measure=:direction_norm, maxiter=maxiter,
+                    scaleF=false, iprint=iprint)
             else
                 SteepestDescentNonMonotone!(n, m, copy(x0);
                     M=4, eta=1.0e-4, rho=0.5, initial_step=1.0,
-                    epsopt=SD_TOL, maxiter=maxiter, scaleF=false, iprint=iprint)
+                    epsopt=SD_TOL, stop_measure=:direction_norm,
+                    maxiter=maxiter, scaleF=false, iprint=iprint)
             end
-            solver_time += run_stats.time
+            solver_time += run_stats.method_time
             checked = Vector{Vector{Float64}}()
             quality = nothing
             check_time += @elapsed checked, quality = pareto_critical_candidates(
-                [solution], n, m; sigma=0.1, tau=0.01, maxiter=2000)
+                [solution], n, m; sigma=0.1, tau=0.01, maxiter=2000,
+                decision_rule=:norm_certificate)
             local_count = 0
             archive_time += @elapsed local_count = add_reported_points!(
                 archive, all_x, problem, checked, n, m)
             candidates += local_count
-            converged += run_stats.inform == 1
+            record_run!(run_stats)
             keep_stats && push!(stats, run_stats)
         end
     end
@@ -156,7 +190,10 @@ function run_case(method::Symbol, problem::String, block::Int;
     total_time = solver_time + check_time + archive_time
     return (method=method, problem=problem, block=block, n=n, m=m,
         x=x, f=f, stats=stats, runs=runs, candidates=candidates,
-        converged=converged, solver_time=solver_time,
+        converged=converged, iteration_limits=iteration_limits, failures=failures,
+        iterations=iterations, objective_evaluations=objective_evaluations,
+        gradient_evaluations=gradient_evaluations, backtracks=backtracks,
+        direction_subproblems=direction_subproblems, solver_time=solver_time,
         check_time=check_time, archive_time=archive_time,
         total_time=total_time, wall_time=wall_time)
 end
@@ -180,6 +217,13 @@ function write_case(output, result)
         println(io, "m = $(result.m)")
         println(io, "runs = $(result.runs)")
         println(io, "converged = $(result.converged)")
+        println(io, "iteration_limits = $(result.iteration_limits)")
+        println(io, "failures = $(result.failures)")
+        println(io, "iterations = $(result.iterations)")
+        println(io, "objective_evaluations = $(result.objective_evaluations)")
+        println(io, "gradient_evaluations = $(result.gradient_evaluations)")
+        println(io, "backtracks = $(result.backtracks)")
+        println(io, "direction_subproblems = $(result.direction_subproblems)")
         println(io, "candidates = $(result.candidates)")
         println(io, "nondominated = $(length(result.f))")
         println(io, "solver_time = $(repr(result.solver_time))")
