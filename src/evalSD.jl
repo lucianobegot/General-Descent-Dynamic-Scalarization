@@ -30,6 +30,64 @@ A tuple `(d, lambda, info)` where:
     - `-1`: solver or numerical issue
 """
 
+# Last-resort deterministic solve used only after the primary QP and the
+# Float64 face refinement both fail.  With at most ten objectives in the
+# paper, exhaustive face enumeration is finite (at most 1023 faces).
+function _evalSD_high_precision_faces!(d::Vector{T}, lambda::Vector{T},
+                                       JF::Matrix{T}) where {T<:AbstractFloat}
+    m, n = size(JF)
+    m <= 12 || return false
+    all(isfinite, JF) || return false
+    result = setprecision(BigFloat, 256) do
+        Jbig = BigFloat.(JF)
+        gradient_scale = maximum(abs, Jbig)
+        if iszero(gradient_scale)
+            return (fill(one(BigFloat) / BigFloat(m), m), zeros(BigFloat, n), zero(BigFloat))
+        end
+        Sbig = Jbig ./ gradient_scale
+        Hbig = Sbig * transpose(Sbig)
+        best_q = BigFloat(Inf)
+        best_w = zeros(BigFloat, m)
+        feasibility_tolerance = BigFloat("1e-50")
+        for mask in 1:(1 << m) - 1
+            ids = findall(i -> !iszero(mask & (1 << (i - 1))), 1:m)
+            k = length(ids)
+            K = [Hbig[ids, ids] ones(BigFloat, k);
+                 ones(BigFloat, 1, k) zeros(BigFloat, 1, 1)]
+            rhs = [zeros(BigFloat, k); one(BigFloat)]
+            solution = try
+                K \ rhs
+            catch
+                nothing
+            end
+            solution === nothing && continue
+            weights = view(solution, 1:k)
+            minimum(weights) >= -feasibility_tolerance || continue
+            candidate = zeros(BigFloat, m)
+            candidate[ids] .= max.(weights, zero(BigFloat))
+            total = sum(candidate)
+            total > zero(BigFloat) || continue
+            candidate ./= total
+            q = dot(candidate, Hbig * candidate) / BigFloat(2)
+            if q < best_q
+                best_q = q
+                best_w .= candidate
+            end
+        end
+        isfinite(best_q) || return nothing
+        direction = -transpose(Jbig) * best_w
+        slopes = Jbig * direction
+        (best_w, direction, maximum(slopes))
+    end
+    result === nothing && return false
+    weights_big, direction_big, max_slope_big = result
+    lambda .= T.(weights_big)
+    d .= T.(direction_big)
+    all(isfinite, lambda) && all(isfinite, d) || return false
+    max_slope_big < zero(BigFloat) && return true
+    return norm(d) <= eps(T)^(one(T) / T(3))
+end
+
 # Deterministic safeguard for the paper's problems (at most ten objectives).
 # It is invoked only when RipQP reports success but returns a non-descent
 # direction near criticality. Enumerating every simplex face also covers
@@ -38,7 +96,18 @@ function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
                                   JF::Matrix{T}) where {T<:AbstractFloat}
     m, _ = size(JF)
     m <= 12 || return false
-    Q = Matrix(Symmetric(JF * transpose(JF)))
+    gradient_scale = maximum(abs, JF)
+    isfinite(gradient_scale) || return false
+    if iszero(gradient_scale)
+        fill!(lambda, one(T) / T(m))
+        fill!(d, zero(T))
+        return true
+    end
+    # Scale before forming the Gram matrix.  Computing JF*JF' first can
+    # overflow on otherwise finite benchmark gradients, which defeats the
+    # numerical recovery precisely when it is needed.
+    scaled_JF = JF ./ gradient_scale
+    Q = Matrix(Symmetric(scaled_JF * transpose(scaled_JF)))
     qscale = maximum(abs, Q)
     if iszero(qscale)
         fill!(lambda, one(T) / T(m))
@@ -74,6 +143,36 @@ function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
     end
     isfinite(best_q) || return false
     lambda .= best_w
+    # Refine only the selected active face at higher precision.  This path is
+    # reached solely after the primary QP solve failed or returned an invalid
+    # direction.  It removes enough error from nearly singular KKT systems to
+    # preserve the theoretical sign of very small directional derivatives.
+    support = findall(weight -> weight > weight_tolerance, best_w)
+    if !isempty(support)
+        refined = setprecision(BigFloat, 256) do
+            Sbig = BigFloat.(scaled_JF[support, :])
+            Hbig = Sbig * transpose(Sbig)
+            k = length(support)
+            Kbig = [Hbig ones(BigFloat, k);
+                    ones(BigFloat, 1, k) zeros(BigFloat, 1, 1)]
+            rhsbig = [zeros(BigFloat, k); one(BigFloat)]
+            solution = try
+                Kbig \ rhsbig
+            catch
+                nothing
+            end
+            solution === nothing && return nothing
+            weights = view(solution, 1:k)
+            minimum(weights) >= -BigFloat("1e-50") || return nothing
+            total = sum(weights)
+            total > zero(BigFloat) || return nothing
+            T.(weights ./ total)
+        end
+        if refined !== nothing
+            fill!(lambda, zero(T))
+            lambda[support] .= refined
+        end
+    end
     # When the normalized dual objective is at roundoff level, the convex
     # hull contains zero to working precision.  Returning an exact zero
     # direction avoids turning cancellation in JF' * lambda into a spurious
@@ -86,7 +185,16 @@ function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
     all(isfinite, d) && all(isfinite, lambda) || return false
     slopes = JF * d
     maximum(slopes) < zero(T) && return true
-    return false
+    # Near a Pareto-critical point, converting the active-set solution back
+    # to Float64 can make a theoretically nonpositive slope slightly
+    # positive.  Report the finite, nearly zero direction as a successful
+    # subproblem solution and let the outer method apply its own stopping
+    # tolerance.  This threshold is purely numerical and is stricter than the
+    # 1e-5 stopping tolerance used in the experiments.
+    near_zero = best_q <= T(1024) * eps(T) &&
+                norm(d) <= eps(T)^(one(T) / T(3))
+    near_zero && return true
+    return _evalSD_high_precision_faces!(d, lambda, JF)
 end
 
 function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T}) where {T<:AbstractFloat}
@@ -165,19 +273,25 @@ function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T})
     stats = ripqp(qp, display=false)
     lambda .= stats.solution
 
-    if stats.status == :first_order || stats.status == :optimal
+    solver_success = stats.status == :first_order || stats.status == :optimal
+
+    # Compute direction d = -JF' * λ.  For the paper's problems (m <= 10),
+    # the deterministic face refinement is also a recovery when RipQP fails.
+    # It was already used when a nominally successful solve returned a
+    # non-descent direction; extending it to solver failure changes no
+    # successful solve and prevents isolated numerical failures near
+    # stationarity.
+    direction_valid = solver_success && all(isfinite, lambda)
+    if direction_valid
+        mul!(d, JF', -lambda)
+        slopes = JF * d
+        direction_valid = all(isfinite, d) && all(isfinite, slopes) &&
+                          maximum(slopes) < ZERO
+    end
+    if direction_valid
         inform = 1
     else
-        inform = -1
-    end
-
-    # Compute direction d = -JF' * λ
-    mul!(d, JF', -lambda)
-    if inform == 1
-        slopes = JF * d
-        if !all(isfinite, slopes) || maximum(slopes) >= ZERO
-            inform = _evalSD_face_refinement!(d, lambda, JF) ? 1 : -1
-        end
+        inform = _evalSD_face_refinement!(d, lambda, JF) ? 1 : -1
     end
     return d, lambda, inform
 end
