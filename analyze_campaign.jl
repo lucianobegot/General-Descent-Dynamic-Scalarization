@@ -58,6 +58,14 @@ for problem in problems, block in blocks
         hv = reference === nothing ? missing : hypervolume_metric(front, reference)
         push!(records, (problem=problem, block=block, method=method,
             nd=length(front), candidates=Int(summary["candidates"]),
+            converged=Int(summary["converged"]),
+            iteration_limits=Int(summary["iteration_limits"]),
+            failures=Int(summary["failures"]),
+            iterations=Int(summary["iterations"]),
+            objective_evaluations=Int(summary["objective_evaluations"]),
+            gradient_evaluations=Int(summary["gradient_evaluations"]),
+            backtracks=Int(summary["backtracks"]),
+            direction_subproblems=Int(summary["direction_subproblems"]),
             solver_time=solver,
             check_time=Float64(summary["check_time"]),
             archive_time=Float64(summary["archive_time"]), total_time=total,
@@ -71,10 +79,13 @@ isempty(records) && error("No complete cases found in $root")
 
 block_path = joinpath(root, "block_metrics.csv")
 open(block_path, "w") do io
-    println(io, "problem,block,method,ND,candidates,solver_time,check_time,archive_time,total_time,ND_per_solver_second,ND_per_total_second,Gamma,hypervolume")
+    println(io, "problem,block,method,ND,candidates,converged,iteration_limits,failures,iterations,objective_evaluations,gradient_evaluations,backtracks,direction_subproblems,solver_time,check_time,archive_time,total_time,ND_per_solver_second,ND_per_total_second,Gamma,hypervolume")
     for r in records
         hv = ismissing(r.hypervolume) ? "" : repr(r.hypervolume)
         println(io, join((r.problem, r.block, r.method, r.nd, r.candidates,
+            r.converged, r.iteration_limits, r.failures, r.iterations,
+            r.objective_evaluations, r.gradient_evaluations, r.backtracks,
+            r.direction_subproblems,
             r.solver_time, r.check_time, r.archive_time, r.total_time, r.nd_per_solver_second,
             r.nd_per_total_second, r.gamma, hv), ','))
     end
@@ -82,12 +93,20 @@ end
 
 aggregate_path = joinpath(root, "aggregate_metrics.csv")
 open(aggregate_path, "w") do io
-    println(io, "problem,method,observations,ND_mean,ND_sd,solver_time_mean,solver_time_sd,check_time_mean,check_time_sd,archive_time_mean,archive_time_sd,total_time_mean,total_time_sd,ND_per_solver_second_mean,ND_per_solver_second_sd,ND_per_total_second_mean,ND_per_total_second_sd,Gamma_mean,Gamma_sd,hypervolume_mean,hypervolume_sd")
+    println(io, "problem,method,observations,ND_mean,ND_sd,converged_mean,converged_sd,iteration_limits_mean,iteration_limits_sd,failures_mean,failures_sd,iterations_mean,iterations_sd,objective_evaluations_mean,objective_evaluations_sd,gradient_evaluations_mean,gradient_evaluations_sd,backtracks_mean,backtracks_sd,direction_subproblems_mean,direction_subproblems_sd,solver_time_mean,solver_time_sd,check_time_mean,check_time_sd,archive_time_mean,archive_time_sd,total_time_mean,total_time_sd,ND_per_solver_second_mean,ND_per_solver_second_sd,ND_per_total_second_mean,ND_per_total_second_sd,Gamma_mean,Gamma_sd,hypervolume_mean,hypervolume_sd")
     for problem in problems, method in methods
         rows = [r for r in records if r.problem == problem && r.method == method]
         isempty(rows) && continue
         stat(values) = length(values) == 1 ? (mean(values), 0.0) : (mean(values), std(values))
         nd = stat(Float64[r.nd for r in rows])
+        converged = stat(Float64[r.converged for r in rows])
+        limits = stat(Float64[r.iteration_limits for r in rows])
+        failures = stat(Float64[r.failures for r in rows])
+        iterations = stat(Float64[r.iterations for r in rows])
+        nfev = stat(Float64[r.objective_evaluations for r in rows])
+        ngev = stat(Float64[r.gradient_evaluations for r in rows])
+        backtracks = stat(Float64[r.backtracks for r in rows])
+        subproblems = stat(Float64[r.direction_subproblems for r in rows])
         solver = stat([r.solver_time for r in rows])
         check = stat([r.check_time for r in rows])
         archive = stat([r.archive_time for r in rows])
@@ -98,6 +117,9 @@ open(aggregate_path, "w") do io
         hvs = Float64[r.hypervolume for r in rows if !ismissing(r.hypervolume)]
         hv = isempty(hvs) ? (missing, missing) : stat(hvs)
         println(io, join((problem, method, length(rows), nd[1], nd[2],
+            converged[1], converged[2], limits[1], limits[2], failures[1], failures[2],
+            iterations[1], iterations[2], nfev[1], nfev[2], ngev[1], ngev[2],
+            backtracks[1], backtracks[2], subproblems[1], subproblems[2],
             solver[1], solver[2], check[1], check[2], archive[1], archive[2],
             total[1], total[2], solver_rate[1], solver_rate[2],
             rate[1], rate[2], gamma[1], gamma[2],
