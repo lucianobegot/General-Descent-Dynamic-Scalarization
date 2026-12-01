@@ -1,6 +1,7 @@
 """
     SteepestDescent!(n::Int, m::Int, x::Vector{T};
-                     epsopt::T = 5.0 * MACHEPS12,
+                     epsopt::T = 1e-5,
+                     stop_measure::Symbol = :direction_norm,
                      scaleF::Bool = true,
                      iprint::Bool = true,
                      maxiter::Int = MAXOUTITER) where {T<:AbstractFloat}
@@ -12,6 +13,8 @@ Main implementation of the Steepest Descent algorithm for multiobjective optimiz
 - `m`        : number of objectives.
 - `x`        : initial point (will be modified in-place).
 - `epsopt`   : stopping tolerance for the optimality condition.
+- `stop_measure`: `:theta` for the historical Cauchy-subproblem value or
+  `:direction_norm` for `norm(d_SD)`.
 - `scaleF`   : whether to scale the objectives using `scalefactor`.
 - `iprint`   : whether to print iteration and summary information.
 - `maxiter`  : outer iteration safeguard (default 2000, unchanged).
@@ -19,7 +22,8 @@ Main implementation of the Steepest Descent algorithm for multiobjective optimiz
 # Returns
 A tuple `(xsol, stats)` where:
 - `xsol`  : final solution vector.
-- `stats` : named tuple with fields `(outiter, time, nfev, ngev, theta, inform)`.
+- `stats` includes the stopping measure, direction norm, evaluation counts,
+  line-search reductions, direction-subproblem count, reason, and timings.
 
 # Notes
 This routine uses:
@@ -30,12 +34,15 @@ This routine uses:
 """
 function SteepestDescent!(n::Int, m::Int,
                 x::Vector{T};
-                epsopt::T = 5.0*MACHEPS12,
+                epsopt::T = T(1e-5),
+                stop_measure::Symbol = :direction_norm,
                 scaleF::Bool = true,
                 iprint::Bool = true,
                 maxiter::Int = MAXOUTITER) where {T<:AbstractFloat}
 
     maxiter >= 0 || throw(ArgumentError("maxiter must be nonnegative."))
+    stop_measure in (:theta, :direction_norm) ||
+        throw(ArgumentError("stop_measure must be :theta or :direction_norm."))
 
     # -----------------------------
     # Initialization
@@ -73,7 +80,11 @@ function SteepestDescent!(n::Int, m::Int,
     nfev    = 0
     ngev    = 0
     theta  = NaN
+    direction_norm = T(NaN)
     infoLS = -99
+    backtracks = 0
+    direction_subproblems = 0
+    reason = :not_started
 
     # Evaluate the objective function F at x
     for i in 1:m
@@ -81,7 +92,10 @@ function SteepestDescent!(n::Int, m::Int,
         nfev += 1
         if flag != 1
             inform = -1
-            return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+            reason = :invalid_objective
+            return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                inform, reason, backtracks, direction_subproblems,
+                stop_measure, epsopt, iprint)
         end
     end    
 
@@ -100,19 +114,27 @@ function SteepestDescent!(n::Int, m::Int,
             ngev += 1
             if flag != 1
                 inform = -1
-                return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+                reason = :invalid_gradient
+                return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                    inform, reason, backtracks, direction_subproblems,
+                    stop_measure, epsopt, iprint)
             end
             @views JF[i, :] .= g
         end
         
         # Compute steepest descent direction
+        direction_subproblems += 1
         dSD, lambda, infoIS = evalSD!(n, m, dSD, lambda, JF)
         if infoIS != 1
             inform = -2
-            return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+            reason = :direction_failure
+            return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                inform, reason, backtracks, direction_subproblems,
+                stop_measure, epsopt, iprint)
         end
 
         dSDeucn = norm(dSD)
+        direction_norm = dSDeucn
 
         # Optimal value of the projected gradient subproblem:
         # theta = max( JF * dSD ) + 0.5 * ||dSD||^2
@@ -136,14 +158,21 @@ function SteepestDescent!(n::Int, m::Int,
         # -----------------------------
         # Stopping criteria
         # -----------------------------
-        if abs(theta) <= epsopt
+        stop_value = stop_measure == :direction_norm ? direction_norm : abs(theta)
+        if stop_value <= epsopt
             inform = 1
-            return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+            reason = stop_measure == :direction_norm ? :direction_norm : :theta
+            return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                inform, reason, backtracks, direction_subproblems,
+                stop_measure, epsopt, iprint)
         end
 
         if outiter >= maxiter
             inform = 2
-            return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+            reason = :maxiter
+            return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                inform, reason, backtracks, direction_subproblems,
+                stop_measure, epsopt, iprint)
         end
 
         # -----------------------------
@@ -156,12 +185,17 @@ function SteepestDescent!(n::Int, m::Int,
 
         # Line search using Armijo-type condition
         stp = ONE
-        stp, Fplus, nfevLS, infoLS = armijo!(stp, n, m, x, d, F, JF, sF)
+        stp, Fplus, nfevLS, infoLS, reductions = armijo!(
+            stp, n, m, x, d, F, JF, sF; return_backtracks=true)
         nfev += nfevLS
+        backtracks += reductions
 
         if infoLS == -1
             inform = -3
-            return finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+            reason = :line_search_failure
+            return finish(t0, x, outiter, nfev, ngev, theta, direction_norm,
+                inform, reason, backtracks, direction_subproblems,
+                stop_measure, epsopt, iprint)
         end
 
         # Update x and F
@@ -173,7 +207,9 @@ end
 # ------------------------------------------------------------
 # Helper
 # ------------------------------------------------------------
-function finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
+function finish(t0, x, outiter, nfev, ngev, theta, direction_norm, inform,
+                reason, backtracks, direction_subproblems, stop_measure,
+                epsopt, iprint)
     time_spent = (time_ns() - t0) / 1e9
     if iprint
         if inform == 1
@@ -200,6 +236,17 @@ function finish(t0, x, outiter, nfev, ngev, theta, inform, iprint)
         nfev    = nfev,
         ngev    = ngev,
         theta   = theta,
-        inform  = inform
+        direction_norm = direction_norm,
+        stop_measure = stop_measure,
+        stop_value = stop_measure == :direction_norm ? direction_norm : abs(theta),
+        stop_tolerance = epsopt,
+        inform  = inform,
+        reason = reason,
+        backtracks = backtracks,
+        direction_subproblems = direction_subproblems,
+        method_time = time_spent,
+        archive_time = 0.0,
+        verification_time = 0.0,
+        total_time = time_spent
     )
 end
