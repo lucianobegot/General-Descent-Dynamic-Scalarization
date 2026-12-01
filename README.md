@@ -65,17 +65,23 @@ Use a different output folder with `--output=results/my_run`.
 Each of the five blocks uses 300 trajectories per method. GD uses six initial
 weights at each of 50 starting points. SD and SD-NM use 300 starting points.
 All methods have a safeguard of 20,000 iterations. Objective scaling is off.
-The complete numerical parameters are written explicitly in
-`experiment_tools.jl` and `paper_campaign.toml`.
+The campaign design is in `paper_campaign.toml`; the numerical parameters are
+written explicitly near the top of `experiment_tools.jl` and in `run_case`.
 
+The three methods use norm-based stopping tests with tolerance `1e-5`. SD and
+SD-NM use the norm of the multiobjective Cauchy direction, while GD uses the
+norm of its current scalarized gradient. GD uses the relative local collection
+gate (`1e-2`), the archive-based separation rule (`1e-3`), and the strict
+Pareto-criticality certificate described in the paper.
 
 ## Output and analysis
 
 Every completed case contains:
 
 - `archive.csv`: decision and objective vectors;
-- `summary.toml`: counts and separated solver, quality-check, archive, and
-  complete times.
+- `summary.toml`: stopping counts, evaluations, iterations, backtrackings,
+  subproblem counts, and separated method, verification, archive, and complete
+  times. Reaching the iteration limit is recorded separately from convergence.
 
 `analyze_campaign.jl` creates block-level and mean/standard-deviation tables
 for ND, time, ND/s, Gamma, and hypervolume where applicable. Hypervolume can
@@ -87,4 +93,6 @@ be expensive for large archives; use `--skip-hv` to postpone it.
 julia --project=. -e "using Pkg; Pkg.test()"
 ```
 
-The tests cover all three methods, the persistent archive, and representative five- and ten-objective problems.
+The tests cover all three methods, the persistent archive, and representative
+five- and ten-objective problems.
+
