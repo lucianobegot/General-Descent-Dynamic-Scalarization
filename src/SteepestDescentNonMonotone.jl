@@ -1,6 +1,7 @@
 """
     SteepestDescentNonMonotone!(n, m, x; M=4, eta=1e-4, rho=0.5,
-        initial_step=1.0, epsopt=1e-6, maxiter=MAXOUTITER, scaleF=false,
+        initial_step=1.0, epsopt=1e-5, stop_measure=:direction_norm,
+        maxiter=MAXOUTITER, scaleF=false,
         iprint=true, min_step=STPMIN, max_backtracks=100, store_trace=false)
 
 Multiobjective steepest descent with the max-type nonmonotone line search of
@@ -21,8 +22,8 @@ Each component uses ITS OWN directional derivative. Only accepted iterates enter
 the memory, which is local to this call; rejected trials never enter it.
 
 # Parameters and differences from the experimental setup of the reference
-- `M=4`, `eta=1e-4`, `rho=0.5`, `initial_step=1` and `epsopt=1e-6` follow
-  Section 7. Here `eta` is the paper's delta, and `initial_step` is its mu.
+- `M=4`, `eta=1e-4`, `rho=0.5`, and `initial_step=1` follow Section 7.
+  Here `eta` is the paper's delta, and `initial_step` is its mu.
 - `M` counts PREVIOUS iterates: the full window has M+1 vectors including the
   current iterate. `M=0` gives the componentwise monotone Armijo control. It is
   not bitwise equivalent to our existing `armijo!`, which uses a common slope
@@ -35,7 +36,8 @@ the memory, which is local to this call; rejected trials never enter it.
   Section 7 uses boxes in its experiments; Algorithm 3 itself is unconstrained.
 - `maxiter`, `min_step`, `max_backtracks` and stagnation/finite-value checks are
   numerical safeguards. Exhausting them is NOT convergence. No time limit is set.
-- The stopping test is abs(theta) < epsopt, with
+- The default stopping test is `norm(d) <= epsopt`. The historical
+  `abs(theta) <= epsopt` test remains available through `stop_measure=:theta`, with
   theta = max_i grad(f_i)'*d + 0.5*dot(d,d), computed using `evalSD!`'s numerical
   direction. This is not the collected-archive Pareto-criticality filter.
 
@@ -65,7 +67,8 @@ xsol, stats = SteepestDescentNonMonotone!(n, m, copy(x0); M=4, scaleF=false)
 """
 function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
         M::Int=4, eta::T=T(1e-4), rho::T=T(0.5), initial_step::T=one(T),
-        epsopt::T=T(1e-6), maxiter::Int=MAXOUTITER, scaleF::Bool=false,
+        epsopt::T=T(1e-5), stop_measure::Symbol=:direction_norm,
+        maxiter::Int=MAXOUTITER, scaleF::Bool=false,
         iprint::Bool=true, min_step::T=T(STPMIN), max_backtracks::Int=100,
         store_trace::Bool=false) where {T<:AbstractFloat}
 
@@ -74,6 +77,8 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
     0 <= M < typemax(Int) || throw(ArgumentError("M must be nonnegative and M+1 representable."))
     maxiter >= 0 || throw(ArgumentError("maxiter must be nonnegative."))
     max_backtracks >= 0 || throw(ArgumentError("max_backtracks must be nonnegative."))
+    stop_measure in (:theta, :direction_norm) ||
+        throw(ArgumentError("stop_measure must be :theta or :direction_norm."))
     0 < eta < 1 || throw(ArgumentError("eta must lie in (0,1)."))
     0 < rho < 1 || throw(ArgumentError("rho must lie in (0,1)."))
     isfinite(epsopt) && epsopt > 0 || throw(ArgumentError("epsopt must be finite and positive."))
@@ -91,7 +96,9 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
     memory = Matrix{T}(undef, m, M + 1)
     stored, slot = 1, 1
     outiter = nfev = ngev = backtracks = 0
+    direction_subproblems = 0
     theta, last_step = T(NaN), zero(T)
+    direction_norm = T(NaN)
     inform, reason = 0, :not_started
     trace = store_trace ? NamedTuple[] : nothing
 
@@ -144,6 +151,7 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
 
         # Algorithm 3, steps 2-3: the direction and stationarity measure are
         # always evaluated at the current ACCEPTED iterate, not at a trial.
+        direction_subproblems += 1
         _, _, info_direction = evalSD!(n, m, d, lambda, JF)
         if info_direction != 1 || !all(isfinite, d) || !all(isfinite, lambda)
             inform, reason = -2, :direction_failure
@@ -151,6 +159,7 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
             break
         end
         mul!(slope, JF, d)
+        direction_norm = norm(d)
         theta = maximum(slope) + dot(d, d) / 2
         if !all(isfinite, slope) || !isfinite(theta)
             inform, reason = -2, :invalid_direction
@@ -159,8 +168,10 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
         if iprint && outiter % 10 == 0
             @printf("  iter=%d  |theta|=%.3e  evalf=%d  evalg=%d\n", outiter, abs(theta), nfev, ngev)
         end
-        if abs(theta) < epsopt
-            inform, reason = 1, :critical
+        stop_value = stop_measure == :direction_norm ? direction_norm : abs(theta)
+        if stop_value <= epsopt
+            inform = 1
+            reason = stop_measure == :direction_norm ? :direction_norm : :theta
             break
         elseif outiter >= maxiter
             inform, reason = 2, :maxiter
@@ -204,8 +215,12 @@ function SteepestDescentNonMonotone!(n::Int, m::Int, x::Vector{T};
     iprint && @printf("SD-NM: %s (inform=%d), iterations=%d, time=%.6f s\n",
         string(reason), inform, outiter, elapsed)
     return x, (outiter=outiter, time=elapsed, nfev=nfev, ngev=ngev,
-        theta=theta, inform=inform, reason=reason, backtracks=backtracks,
-        last_step=last_step, trace=trace)
+        theta=theta, direction_norm=direction_norm, stop_measure=stop_measure,
+        stop_value=stop_measure == :direction_norm ? direction_norm : abs(theta),
+        stop_tolerance=epsopt, inform=inform, reason=reason,
+        backtracks=backtracks, direction_subproblems=direction_subproblems,
+        last_step=last_step, trace=trace, method_time=elapsed,
+        archive_time=0.0, verification_time=0.0, total_time=elapsed)
 end
 
 # A domain error at a trial is a rejected trial, not permission to accept it.
