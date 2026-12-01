@@ -63,7 +63,9 @@ if isfile(snapshot) && read(snapshot, String) != read(config_path, String)
 end
 isfile(snapshot) || cp(config_path, snapshot)
 
-source_files = vcat([joinpath(@__DIR__, "experiment_tools.jl")],
+source_files = vcat([joinpath(@__DIR__, "experiment_tools.jl"),
+                     joinpath(@__DIR__, "run_campaign.jl"),
+                     joinpath(@__DIR__, "analyze_campaign.jl")],
     sort(filter(isfile, readdir(joinpath(@__DIR__, "src"); join=true))))
 source_hash = bytes2hex(sha256(reduce(vcat, read.(source_files))))
 hash_path = joinpath(output, "source.sha256")
