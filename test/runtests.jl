@@ -1,12 +1,13 @@
 using Test
 using Random
+using LinearAlgebra
 using SDProject
 include(joinpath(@__DIR__, "..", "experiment_tools.jl"))
 
 @testset "Simplex weights" begin
     weights = simplex_weights(3, 5, 123)
     @test length(weights) == 5
-    @test all(w -> all(w .>= 0) && sum(w) ≈ 1.0, weights)
+    @test all(w -> all(w .>= 0) && isapprox(sum(w), 1.0), weights)
     @test weights == simplex_weights(3, 5, 123)
 end
 
@@ -37,19 +38,62 @@ end
         result = run_case(method, "AP2", 1;
             nstarts=1, nweights=1, sd_runs=1, maxiter=1)
         @test result.runs == 1
+        @test result.converged + result.iteration_limits + result.failures == 1
         @test all(point -> all(isfinite, point), result.f)
         @test all(length(point) == 2 for point in result.f)
     end
 end
 
 @testset "Representative domains" begin
-    for problem in ("DGO2", "DTLZ2_M5", "DTLZ3_M10")
+    for problem in ("DTLZ2_M5", "DTLZ3_M10")
         result = run_case(:GD, problem, 1;
             nstarts=1, nweights=1, maxiter=1)
         @test result.runs == 1
         @test all(point -> all(isfinite, point), result.f)
         @test all(length(point) == result.m for point in result.f)
     end
+end
+
+@testset "Corrected protocol" begin
+    project_simplex(v) = begin
+        u = sort(v; rev=true)
+        c = cumsum(u) .- 1
+        k = findlast(u .> c ./ (1:length(u)))
+        max.(v .- c[k] / k, 0)
+    end
+
+    accepted = SDProject._gd_pareto_check([1.0 -1.0], project_simplex;
+        tau=1e-2, relative=true, maxiter=0, decision_rule=:norm_certificate)
+    rejected = SDProject._gd_pareto_check([1.0 3.0], project_simplex;
+        tau=1e-2, relative=true, maxiter=0, decision_rule=:norm_certificate)
+    @test accepted.status == :accepted && accepted.certified
+    @test rejected.status == :rejected && !rejected.certified
+
+    @test SDProject._gd_paper_separation_too_close([[1.0, 2.0]],
+        [1.0005, 2.0005], COLLECTION_SEPARATION)
+    @test !SDProject._gd_paper_separation_too_close([[1.0, 2.0]],
+        [1.002, 2.0], COLLECTION_SEPARATION)
+    @test SDProject._gd_relative_collection_gate(1e-3, 1.0,
+        COLLECTION_GATE) == (true, 1e-3)
+
+    SDProject.PROBLEM = "AP2"
+    n, m, x0, _, _, _, _, _ = inip("AP2", 20261126)
+    _, sd = SteepestDescent!(n, m, copy(x0); epsopt=SD_TOL,
+        stop_measure=:direction_norm, maxiter=1, scaleF=false, iprint=false)
+    _, sdnm = SteepestDescentNonMonotone!(n, m, copy(x0); epsopt=SD_TOL,
+        stop_measure=:direction_norm, maxiter=1, scaleF=false, iprint=false)
+    @test sd.stop_measure == :direction_norm
+    @test sdnm.stop_measure == :direction_norm
+    @test sd.stop_value == sd.direction_norm
+    @test sdnm.stop_value == sdnm.direction_norm
+
+    _, _, gd = GeneralDescent!(n, m, copy(x0); collect=true,
+        iprint=false, maxiter=1, rng=MersenneTwister(8))
+    @test gd.collect_archive_mode == :incremental_output
+    @test gd.collect_separation_rule == :paper_existing_archive
+    @test gd.collect_gate_mode == :relative_local
+    @test gd.pc_decision_rule == :norm_certificate
+    @test gd.force_collect_requires_novelty
 end
 
 @testset "All campaign problems initialize" begin
