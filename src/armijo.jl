@@ -25,7 +25,8 @@ A tuple `(stp, fend, nfev, info)` where:
 """
 
 function armijo!(stp::T, n::Int, m::Int, x::Vector{T}, d::Vector{T},
-                f0::Vector{T}, Jf::Matrix{T}, sf::Vector{T}) where {T<:AbstractFloat}
+                f0::Vector{T}, Jf::Matrix{T}, sf::Vector{T};
+                return_backtracks::Bool=false) where {T<:AbstractFloat}
 
     # ------------------------------------------------------------
     # Initialization
@@ -38,6 +39,8 @@ function armijo!(stp::T, n::Int, m::Int, x::Vector{T}, d::Vector{T},
     f    = ZERO
     ind  = 0
     sdc  = false
+    done(info) = return_backtracks ?
+        (stp, fend, nfev, info, outiter) : (stp, fend, nfev, info)
 
     # ------------------------------------------------------------
     # Input validation
@@ -53,7 +56,7 @@ function armijo!(stp::T, n::Int, m::Int, x::Vector{T}, d::Vector{T},
     maxg0 = maximum(g0)
     if maxg0 >= ZERO
         println("ERROR in Armijo.jl: the search direction is not a descent direction.")
-        return stp, fend, nfev, -1
+        return done(-1)
     end
 
     ftest = FTOL * maxg0
@@ -87,10 +90,10 @@ function armijo!(stp::T, n::Int, m::Int, x::Vector{T}, d::Vector{T},
         # Check stopping conditions
         # --------------------------------------------------------
         if sdc
-            return stp, fend, nfev, 1 # success
+            return done(1) # success
         elseif stp == STPMIN
             @printf("\nWARNING: stp = STPMIN. Armijo condition not satisfied.\n")
-            return stp, fend, nfev, 2 # reached lower bound
+            return done(2) # reached lower bound
         end
 
         outiter += 1
