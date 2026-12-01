@@ -24,6 +24,8 @@ result = run_case(METHOD, PROBLEM, 1;
 
 println("\nExecutions: ", result.runs)
 println("Stopping tests satisfied: ", result.converged, "/", result.runs)
+println("Iteration limits: ", result.iteration_limits)
+println("Failures: ", result.failures)
 println("Nondominated points: ", length(result.f))
 
 # `result.x`, `result.f`, and `result.stats` remain available in the session.
