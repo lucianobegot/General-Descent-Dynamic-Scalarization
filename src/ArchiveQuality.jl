@@ -8,7 +8,8 @@ Convert the retained points to reported objectives and refilter afterwards.
 The returned diagnostics include elapsed checking time, outside solver time.
 """
 function pareto_critical_candidates(points, n::Int, m::Int;
-                                    sigma=0.1, tau=0.01, maxiter=2000)
+                                    sigma=0.1, tau=0.01, maxiter=2000,
+                                    decision_rule::Symbol=:norm_certificate)
     project(v) = begin
         u = sort(v; rev=true)
         c = cumsum(u) .- 1
@@ -16,7 +17,7 @@ function pareto_critical_candidates(points, n::Int, m::Int;
         max.(v .- c[k] / k, 0)
     end
     retained = Vector{Vector{Float64}}()
-    checked = rejected = invalid = limited = ngev = 0
+    checked = rejected = inconclusive = invalid = limited = ngev = 0
     elapsed = @elapsed for point in points
         length(point) == n || throw(DimensionMismatch("Unexpected decision dimension."))
         x = Float64.(point)
@@ -48,16 +49,20 @@ function pareto_critical_candidates(points, n::Int, m::Int;
             continue
         end
         check = _gd_pareto_check(G, project; sigma=Float64(sigma),
-            tau=Float64(tau), relative=true, maxiter=Int(maxiter))
-        limited += check.reason == :iteration_limit
+            tau=Float64(tau), relative=true, maxiter=Int(maxiter),
+            decision_rule=decision_rule)
+        limited += check.iterations == maxiter
         if check.status == :accepted
             push!(retained, x)
         elseif check.status == :rejected
             rejected += 1
+        elseif check.status == :inconclusive
+            inconclusive += 1
         else
             invalid += 1
         end
     end
     return retained, (checked=checked, accepted=length(retained), rejected=rejected,
-        invalid=invalid, iteration_limits=limited, ngev=ngev, time=elapsed)
+        inconclusive=inconclusive, invalid=invalid, iteration_limits=limited,
+        ngev=ngev, time=elapsed, decision_rule=decision_rule)
 end
