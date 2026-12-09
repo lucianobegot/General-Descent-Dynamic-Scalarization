@@ -1,0 +1,50 @@
+{
+  "problems": [
+    "AP1",
+    "AP2",
+    "AP3",
+    "AP4",
+    "BK1",
+    "DGO1M",
+    "DGO2",
+    "Far1",
+    "FF1",
+    "IKK1",
+    "JOS1",
+    "MHHM2",
+    "MLF1",
+    "MOP2",
+    "MOP3",
+    "MOP5",
+    "MOP7",
+    "SLCDT2",
+    "SP1"
+  ],
+  "methods": [
+    "GD",
+    "FD_SD_JL",
+    "FD_BB_JL"
+  ],
+  "blocks": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "budgets": [
+    5,
+    15,
+    30
+  ],
+  "reserve_seconds": 0.5,
+  "max_early_seconds": 0.6,
+  "max_overshoot_seconds": 0.25,
+  "max_spread_seconds": 0.75,
+  "hv_reference": 1.1,
+  "hv_exclusions": [
+    "DGO2"
+  ],
+  "gurobi": "12.0.3",
+  "python_reference_commit": "00c727a4673dff1e212322a1612b44f1a54fa189"
+}
