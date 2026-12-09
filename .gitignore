@@ -1,0 +1,6 @@
+results/
+Manifest.toml.bak
+*.tmp
+
+__pycache__/
+.venv/
