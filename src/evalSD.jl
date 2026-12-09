@@ -34,7 +34,9 @@ A tuple `(d, lambda, info)` where:
 # Float64 face refinement both fail.  With at most ten objectives in the
 # paper, exhaustive face enumeration is finite (at most 1023 faces).
 function _evalSD_high_precision_faces!(d::Vector{T}, lambda::Vector{T},
-                                       JF::Matrix{T}) where {T<:AbstractFloat}
+                                       JF::Matrix{T};
+                                       deadline_ns::Union{Nothing,UInt64}=nothing) where {T<:AbstractFloat}
+    deadline_ns !== nothing && time_ns() >= deadline_ns && return false
     m, n = size(JF)
     m <= 12 || return false
     all(isfinite, JF) || return false
@@ -50,6 +52,7 @@ function _evalSD_high_precision_faces!(d::Vector{T}, lambda::Vector{T},
         best_w = zeros(BigFloat, m)
         feasibility_tolerance = BigFloat("1e-50")
         for mask in 1:(1 << m) - 1
+            deadline_ns !== nothing && time_ns() >= deadline_ns && return nothing
             ids = findall(i -> !iszero(mask & (1 << (i - 1))), 1:m)
             k = length(ids)
             K = [Hbig[ids, ids] ones(BigFloat, k);
@@ -93,7 +96,9 @@ end
 # direction near criticality. Enumerating every simplex face also covers
 # singular faces and leaves ordinary trajectories unchanged.
 function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
-                                  JF::Matrix{T}) where {T<:AbstractFloat}
+                                  JF::Matrix{T};
+                                  deadline_ns::Union{Nothing,UInt64}=nothing) where {T<:AbstractFloat}
+    deadline_ns !== nothing && time_ns() >= deadline_ns && return false
     m, _ = size(JF)
     m <= 12 || return false
     gradient_scale = maximum(abs, JF)
@@ -121,6 +126,7 @@ function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
     residual_tolerance = sqrt(eps(T))
     weight_tolerance = eps(T)^(T(2) / T(3))
     for mask in 1:(1 << m) - 1
+        deadline_ns !== nothing && time_ns() >= deadline_ns && return false
         ids = findall(i -> !iszero(mask & (1 << (i - 1))), 1:m)
         k = length(ids)
         K = [H[ids, ids] ones(T, k); ones(T, 1, k) zeros(T, 1, 1)]
@@ -194,10 +200,14 @@ function _evalSD_face_refinement!(d::Vector{T}, lambda::Vector{T},
     near_zero = best_q <= T(1024) * eps(T) &&
                 norm(d) <= eps(T)^(one(T) / T(3))
     near_zero && return true
-    return _evalSD_high_precision_faces!(d, lambda, JF)
+    return _evalSD_high_precision_faces!(d, lambda, JF; deadline_ns=deadline_ns)
 end
 
-function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T}) where {T<:AbstractFloat}
+function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T};
+                 deadline_ns::Union{Nothing,UInt64}=nothing) where {T<:AbstractFloat}
+
+    deadline_reached() = deadline_ns !== nothing && time_ns() >= deadline_ns
+    deadline_reached() && return d, lambda, -2
 
     # ------------------------------------------------------------
     # Case m = 2 (explicit analytical solution)
@@ -270,8 +280,21 @@ function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T})
 
     qp = QuadraticModel(q, tril(Q), A = A, lcon = b, ucon = b, lvar = lb, uvar = ub, c0 = ZERO)
 
-    stats = ripqp(qp, display=false)
+    deadline_reached() && return d, lambda, -2
+    if deadline_ns === nothing
+        stats = ripqp(qp, display=false)
+    else
+        now_ns = time_ns()
+        now_ns >= deadline_ns && return d, lambda, -2
+        remaining = Float64(deadline_ns - now_ns) / 1.0e9
+        stats = ripqp(qp, display=false,
+                      itol=RipQP.InputTol(max_time=max(remaining, eps(Float64))))
+    end
     lambda .= stats.solution
+
+    # A time-limited QP is inconclusive.  In particular, do not start the
+    # deterministic recovery after the enclosing GD deadline has expired.
+    (stats.status == :max_time || deadline_reached()) && return d, lambda, -2
 
     solver_success = stats.status == :first_order || stats.status == :optimal
 
@@ -291,7 +314,9 @@ function evalSD!(n::Int, m::Int, d::Vector{T}, lambda::Vector{T}, JF::Matrix{T})
     if direction_valid
         inform = 1
     else
-        inform = _evalSD_face_refinement!(d, lambda, JF) ? 1 : -1
+        inform = _evalSD_face_refinement!(d, lambda, JF;
+                                          deadline_ns=deadline_ns) ? 1 :
+                 (deadline_reached() ? -2 : -1)
     end
     return d, lambda, inform
 end
