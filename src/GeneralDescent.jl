@@ -43,7 +43,8 @@ end
 function _gd_pareto_check(G::Matrix{T}, project_simplex;
                           sigma::T=T(1e-1), tau::T=T(1e-3),
                           relative::Bool=true, maxiter::Int=2000,
-                          decision_rule::Symbol=:norm_certificate) where {T<:AbstractFloat}
+                          decision_rule::Symbol=:norm_certificate,
+                          deadline_ns::Union{Nothing,UInt64}=nothing) where {T<:AbstractFloat}
     @assert isfinite(sigma) && sigma > 0
     @assert isfinite(tau) && tau >= 0
     @assert maxiter >= 0
@@ -55,9 +56,9 @@ function _gd_pareto_check(G::Matrix{T}, project_simplex;
                      iterations=iter, alpha=T(NaN), stationarity=T(NaN),
                      residual=T(NaN), converged=false, certified=false,
                      certificate_threshold=T(NaN), decision_rule=decision_rule)
-    # Use the same numerical admissibility rule as the safe evaluation
-    # wrappers used by SD, SD-NM, and the independent archive audit.  Merely
-    # finite but excessively large gradients are not reliable certificates.
+    # Match the safe numerical admissibility policy used by SD, SD-NM, and
+    # the independent archive audit. Finite values above BIGNUM are not
+    # reliable enough to serve as Pareto-criticality certificates.
     all(is_a_number, G) || return invalid(0)
 
     # One COMMON scale preserves the original simplex problem and its
@@ -89,9 +90,18 @@ function _gd_pareto_check(G::Matrix{T}, project_simplex;
         JF = Matrix(transpose(B))
         d = zeros(T, n)
         lambda = zeros(T, m)
-        d, lambda, info = evalSD!(n, m, d, lambda, JF)
+        if deadline_ns !== nothing && time_ns() >= deadline_ns
+            return (status=:inconclusive, reason=:deadline,
+                    weights=copy(w), iterations=0, alpha=T(NaN),
+                    stationarity=T(NaN), residual=T(NaN), converged=false,
+                    certified=false, certificate_threshold=certificate_threshold,
+                    decision_rule=decision_rule)
+        end
+        d, lambda, info = evalSD!(n, m, d, lambda, JF;
+                                  deadline_ns=deadline_ns)
         if info != 1 || !all(isfinite, d) || !all(isfinite, lambda)
-            return (status=:inconclusive, reason=:direction_failure,
+            return (status=:inconclusive,
+                    reason=info == -2 ? :deadline : :direction_failure,
                     weights=copy(w), iterations=0, alpha=T(NaN),
                     stationarity=T(NaN), residual=T(NaN), converged=false,
                     certified=false, certificate_threshold=certificate_threshold,
@@ -352,9 +362,13 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     @assert pc_decision_rule in (:legacy_model, :norm_certificate)
     @assert pc_maxiter >= 1
     @assert extreme_tau >= 0
-    @assert time_limit === nothing || time_limit > 0
+    @assert time_limit === nothing || (isfinite(time_limit) && time_limit > 0)
     @assert !stop_on_time_only || time_limit !== nothing
     total_start_time_ns = time_ns()
+    deadline_ns = time_limit === nothing ? nothing :
+        total_start_time_ns + UInt64(round(Int, Float64(time_limit) * 1.0e9))
+    elapsed_seconds() = (time_ns() - total_start_time_ns) / 1.0e9
+    time_remaining() = deadline_ns === nothing || time_ns() < deadline_ns
 
     # workspaces
     g     = Vector{T}(undef, n)
@@ -686,7 +700,8 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
         end
         return _gd_pareto_check(G, project_simplex; sigma=pc_sigma, tau=pc_tau,
                                 relative=pc_tau_mode == :relative_grad_scale2,
-                                maxiter=pc_maxiter, decision_rule=pc_decision_rule)
+                                maxiter=pc_maxiter, decision_rule=pc_decision_rule,
+                                deadline_ns=deadline_ns)
     end
 
     # In the corrected mode, certification precedes dominance insertion.
@@ -1031,9 +1046,6 @@ function GeneralDescent!(n::Int, m::Int, x::Vector{T};
     push!(weight_changed_hist, false)
     push!(weight_change_norm_hist, zero(T))
 
-    start_time_ns = time_ns()
-    elapsed_seconds() = (time_ns() - start_time_ns) / 1.0e9
-    time_remaining() = time_limit === nothing || elapsed_seconds() < Float64(time_limit)
     keep_running() = stop_on_time_only ? time_remaining() : (gnorm > epsopt && outiter < maxiter && time_remaining())
 
     while keep_running()
