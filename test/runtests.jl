@@ -69,6 +69,11 @@ end
     @test accepted.status == :accepted && accepted.certified
     @test rejected.status == :rejected && !rejected.certified
 
+    J = [1.0 3.0]
+    _, _, info = SDProject.evalSD!(1, 2, zeros(1), zeros(2), J;
+        deadline_ns=UInt64(0))
+    @test info == -2
+
     @test SDProject._gd_paper_separation_too_close([[1.0, 2.0]],
         [1.0005, 2.0005], COLLECTION_SEPARATION)
     @test !SDProject._gd_paper_separation_too_close([[1.0, 2.0]],
